@@ -1,5 +1,15 @@
 from schema import GuardOp
 
+
+def managed_transition(phase, expected_phase, has_test_pass):
+    if phase != expected_phase:
+        return None
+    if phase == "implement":
+        return "test"
+    if phase == "test" and has_test_pass:
+        return "ready_for_review"
+    return None
+
 # guard is the rule we defind in yaml and context come from session of agent
 # like [guard --> turn_count, less_than, 8]   [context, turn_count is 9]  this fxn will return false--> block
 def eval_guard(guard, context):

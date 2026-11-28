@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse
 from engine import check, next_phase
 import redis.asyncio as redis
 from schema import (
@@ -282,6 +283,74 @@ async def handle_transition(session_id: str, trigger: str, workflow: Workflow, u
 
 
 app = FastAPI()
+
+
+@app.post("/mcp/runs")
+async def managed_create(api_key: str = Header(...)):
+    from managed_store import create_run
+    user = await authenticate_api_key(api_key)
+    return await create_run(user.id)
+
+
+@app.get("/mcp/runs/{run_id}")
+async def managed_get(run_id: str, api_key: str = Header(...)):
+    from managed_store import get_run
+    user = await authenticate_api_key(api_key)
+    result = await get_run(run_id, user.id)
+    if result is None:
+        raise HTTPException(404, "run not found")
+    return result
+
+
+@app.get("/mcp/runs/{run_id}/events")
+async def managed_events(run_id: str, api_key: str = Header(...)):
+    from managed_store import get_events
+    user = await authenticate_api_key(api_key)
+    events = await get_events(run_id, user.id)
+    if events is None:
+        raise HTTPException(404, "run not found")
+    return {"events": events}
+
+
+@app.post("/mcp/runs/{run_id}/transition")
+async def managed_advance(run_id: str, request: Request, api_key: str = Header(...)):
+    from managed_store import StoreError, advance_run
+    user = await authenticate_api_key(api_key)
+    try:
+        body = await request.json()
+        expected = body["expected_phase"]
+        if not isinstance(expected, str):
+            raise ValueError
+        return await advance_run(run_id, user.id, expected)
+    except StoreError as exc:
+        raise HTTPException(exc.status, exc.message)
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(422, "expected_phase required")
+
+
+@app.post("/mcp/execute")
+async def managed_execute(request: Request, run_id: str, api_key: str = Header(...)):
+    from managed_store import StoreError, enqueue_test
+    user = await authenticate_api_key(api_key)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-tar":
+        raise HTTPException(415, "application/x-tar required")
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > 8 * 1024 * 1024:
+                raise HTTPException(413, "checkpoint too large")
+        except ValueError:
+            raise HTTPException(400, "invalid content-length")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > 8 * 1024 * 1024:
+            raise HTTPException(413, "checkpoint too large")
+        chunks.extend(chunk)
+    try:
+        result = await enqueue_test(run_id, user.id, bytes(chunks))
+    except StoreError as exc:
+        raise HTTPException(exc.status, exc.message)
+    return JSONResponse(result, status_code=202)
 
 
 @app.post("/mcp/load_workflow")

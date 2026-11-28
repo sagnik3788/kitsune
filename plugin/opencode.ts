@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode-ai/plugin"
 import { z } from "zod"
+import { execFileSync } from "node:child_process"
 
 interface KitsuneState {
   current_phase: string
@@ -29,6 +30,7 @@ interface KitsuneTransitionResponse {
 const GATEWAY_URL = process.env.KITSUNE_GATEWAY_URL || "https://kitsune-fofq.onrender.com"
 const API_KEY = process.env.KITSUNE_API_KEY
 const WORKFLOW_NAME = process.env.KITSUNE_WORKFLOW
+const MANAGED = process.env.KITSUNE_MANAGED === "1"
 
 let sessionId: string | null = null
 let initError: string | null = null
@@ -111,6 +113,69 @@ async function initSession(): Promise<boolean> {
 }
 
 export const KitsunePlugin: Plugin = async ({ client }) => {
+  const managedSessions = new Map<string, string>()
+  const managedTools = {
+    kitsune_managed_create: {
+      description: "Create a managed Kitsune run for this OpenCode session. Does not upload source files. This controls plugin tool calls, not the whole OpenCode host.",
+      args: {},
+      execute: async (_: {}, context: { sessionID: string; directory: string }) => {
+        if (!API_KEY) return "[kitsune] KITSUNE_API_KEY not set"
+        if (managedSessions.has(context.sessionID)) return `[kitsune] Run ${managedSessions.get(context.sessionID)} already exists`
+        try {
+          const response = await fetch(`${GATEWAY_URL}/mcp/runs`, { method: "POST", headers: { "api-key": API_KEY, "Content-Type": "application/json" }, body: JSON.stringify({ session_id: context.sessionID }) })
+          if (!response.ok) return `[kitsune] Create failed: ${response.status} ${await response.text()}`
+          const run = await response.json() as { run_id: string }
+          managedSessions.set(context.sessionID, run.run_id)
+          return `[kitsune] Created run ${run.run_id}`
+        } catch (error) { return `[kitsune] Create failed: ${String(error)}` }
+      },
+    },
+    kitsune_managed_status: {
+      description: "Get status of this session's managed run. Backend execution is asynchronous; call again to poll. Does not sandbox the OpenCode host.",
+      args: {},
+      execute: async (_: {}, context: { sessionID: string; directory: string }) => {
+        const id = managedSessions.get(context.sessionID)
+        if (!id) return "[kitsune] No managed run; create one first"
+        const response = await fetch(`${GATEWAY_URL}/mcp/runs/${encodeURIComponent(id)}`, { headers: { "api-key": API_KEY || "" } })
+        return response.ok ? JSON.stringify(await response.json()) : `[kitsune] Status failed: ${response.status} ${await response.text()}`
+      },
+    },
+    kitsune_managed_advance: {
+      description: "Advance this session's managed run using its current expected_phase.",
+      args: { expected_phase: z.string() },
+      execute: async (args: { expected_phase: string }, context: { sessionID: string }) => {
+        const id = managedSessions.get(context.sessionID)
+        if (!id) return "[kitsune] No managed run; create one first"
+        const response = await fetch(`${GATEWAY_URL}/mcp/runs/${encodeURIComponent(id)}/transition`, { method: "POST", headers: { "api-key": API_KEY || "", "Content-Type": "application/json" }, body: JSON.stringify({ expected_phase: args.expected_phase }) })
+        return response.ok ? JSON.stringify(await response.json()) : `[kitsune] Advance failed: ${response.status} ${await response.text()}`
+      },
+    },
+    kitsune_managed_test: {
+      description: "Submit an archive of the exact local Git commit resolved for managed testing. Requires clean tracked files; no shell execution or agent arguments are sent. Untracked/ignored files are excluded. Archive is capped at 8 MiB. The reported archive hash identifies submitted bytes; it is not server attestation of Git provenance or the local commit. This does not contain the OpenCode host.",
+      args: {},
+      execute: async (_: {}, context: { sessionID: string; directory: string }) => {
+        const id = managedSessions.get(context.sessionID)
+        if (!id) return "[kitsune] No managed run; create one first"
+        try {
+          const options = { cwd: context.directory, encoding: "utf8" as const }
+          const status = execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], options)
+          if (status.trim()) return "[kitsune] Tracked files are dirty. Commit first; no working-tree changes will be sent."
+          const revision = execFileSync("git", ["rev-parse", "HEAD"], options).trim()
+          const tar = execFileSync("git", ["archive", "--format=tar", revision], { cwd: context.directory, maxBuffer: 8 * 1024 * 1024 })
+          if (tar.byteLength > 8 * 1024 * 1024) return "[kitsune] Git archive exceeds 8 MiB"
+          const response = await fetch(`${GATEWAY_URL}/mcp/execute?run_id=${encodeURIComponent(id)}`, { method: "POST", headers: { "api-key": API_KEY || "", "Content-Type": "application/x-tar" }, body: tar })
+          return response.ok ? `[kitsune] Test accepted for local commit ${revision}; archive sha256 ${await crypto.subtle.digest("SHA-256", tar).then((hash) => Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("") )}. ${await response.text()}` : `[kitsune] Test submission failed: ${response.status} ${await response.text()}`
+        } catch (error) { return `[kitsune] Test submission failed: ${String(error)}` }
+      },
+    },
+  }
+  if (MANAGED) return {
+    tool: managedTools,
+    "tool.execute.before": async (input: { tool: string }) => {
+      if (["kitsune_managed_create", "kitsune_managed_status", "kitsune_managed_advance", "kitsune_managed_test"].includes(input.tool)) return
+      if (["bash", "shell", "terminal", "run_command"].includes(input.tool.toLowerCase())) throw new Error("[kitsune] Shell execution is disabled in managed mode; use managed Kitsune tools.")
+    },
+  }
   return {
     tool: {
       kitsune_transition: {
