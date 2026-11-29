@@ -2,12 +2,15 @@ import os
 import hashlib
 import json
 import uuid
+import base64
+import binascii
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
@@ -425,6 +428,74 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+def _task_policy(profile_id: str) -> str:
+    catalog_path = os.getenv("KITSUNE_TASK_POLICY_CATALOG")
+    if not catalog_path:
+        raise HTTPException(503, "task policy catalog is not configured")
+    try:
+        catalog = json.loads(Path(catalog_path).read_text())
+        snapshot = catalog[profile_id]
+        from task import automatic_phases, load_policy
+        load_policy(snapshot)
+        automatic_phases(snapshot)
+        return snapshot
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HTTPException(422, "unknown or invalid task policy profile")
+
+
+@app.post("/mcp/tasks")
+async def task_create(request: Request, api_key: str = Header(...)):
+    from task import StoreError, create_task
+    user = await authenticate_api_key(api_key)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-tar":
+        raise HTTPException(415, "application/x-tar required")
+    try:
+        prompt = base64.b64decode(request.headers.get("x-kitsune-prompt", ""), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        raise HTTPException(400, "invalid base64 UTF-8 prompt")
+    profile_id = request.headers.get("x-kitsune-policy-profile", "")
+    from sandbox import MAX_TASK_PROMPT_BYTES
+    if len(prompt.encode("utf-8")) > MAX_TASK_PROMPT_BYTES:
+        raise HTTPException(413, "prompt too large")
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > 8 * 1024 * 1024:
+                raise HTTPException(413, "checkpoint too large")
+        except ValueError:
+            raise HTTPException(400, "invalid content-length")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > 8 * 1024 * 1024:
+            raise HTTPException(413, "checkpoint too large")
+        chunks.extend(chunk)
+    try:
+        result = await create_task(user.id, prompt, _task_policy(profile_id), bytes(chunks))
+    except StoreError as exc:
+        raise HTTPException(exc.status, exc.message)
+    return JSONResponse(result, status_code=202)
+
+
+@app.get("/mcp/tasks/{task_id}")
+async def task_get(task_id: str, api_key: str = Header(...)):
+    from task import get_task
+    user = await authenticate_api_key(api_key)
+    result = await get_task(task_id, user.id)
+    if result is None:
+        raise HTTPException(404, "task not found")
+    return result
+
+
+@app.get("/mcp/tasks/{task_id}/checkpoint")
+async def task_checkpoint(task_id: str, api_key: str = Header(...)):
+    from task import get_task_checkpoint
+    user = await authenticate_api_key(api_key)
+    checkpoint = await get_task_checkpoint(task_id, user.id)
+    if checkpoint is None:
+        raise HTTPException(404, "task or checkpoint not found")
+    return Response(checkpoint, media_type="application/x-tar", headers={"Content-Disposition": f'attachment; filename="{task_id}.tar"'})
 
 
 @app.post("/mcp/load_workflow")

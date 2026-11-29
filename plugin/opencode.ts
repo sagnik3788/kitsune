@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode-ai/plugin"
 import { z } from "zod"
+import { execFileSync } from "node:child_process"
 
 interface KitsuneState {
   current_phase: string
@@ -135,6 +136,37 @@ async function ensureSession(openCodeSessionId: string): Promise<SessionState> {
 }
 
 export const KitsunePlugin: Plugin = async ({ client }) => {
+  const taskSessions = new Map<string, string>()
+  const taskTools = {
+    kitsune_task_submit: {
+      description: "Explicitly submit a Kitsune task using only the committed Git source archive (max 8 MiB); uncommitted, untracked, ignored, and other local-only files are not sent. The guest task owns its subsequent work and checkpoints.",
+      args: { prompt: z.string().min(1).max(65536), policy_profile: z.string().min(1).max(128) },
+      execute: async (args: { prompt: string; policy_profile: string }, context: { sessionID: string; directory: string }) => {
+        if (!API_KEY) return "[kitsune] KITSUNE_API_KEY not set"
+        try {
+          const options = { cwd: context.directory, encoding: "utf8" as const }
+          const revision = execFileSync("git", ["rev-parse", "HEAD"], options).trim()
+          const archive = execFileSync("git", ["archive", "--format=tar", revision], { cwd: context.directory, maxBuffer: 8 * 1024 * 1024 })
+          if (archive.byteLength > 8 * 1024 * 1024) return "[kitsune] Git archive exceeds 8 MiB"
+          const response = await fetch(`${GATEWAY_URL}/mcp/tasks`, { method: "POST", headers: { "api-key": API_KEY, "Content-Type": "application/x-tar", "x-kitsune-prompt": Buffer.from(args.prompt, "utf8").toString("base64"), "x-kitsune-policy-profile": args.policy_profile }, body: archive })
+          if (!response.ok) return `[kitsune] Task submission failed: ${response.status} ${await response.text()}`
+          const task = await response.json() as { task_id: string }
+          taskSessions.set(context.sessionID, task.task_id)
+          return `[kitsune] Submitted task ${task.task_id} from committed source ${revision}. No local-only files were sent.`
+        } catch (error) { return `[kitsune] Task submission failed: ${String(error)}` }
+      },
+    },
+    kitsune_task_status: {
+      description: "Poll the explicitly submitted Kitsune task for this OpenCode session.",
+      args: {},
+      execute: async (_: {}, context: { sessionID: string }) => {
+        const id = taskSessions.get(context.sessionID)
+        if (!id) return "[kitsune] No task submitted in this session"
+        const response = await fetch(`${GATEWAY_URL}/mcp/tasks/${encodeURIComponent(id)}`, { headers: { "api-key": API_KEY || "" } })
+        return response.ok ? JSON.stringify(await response.json()) : `[kitsune] Task status failed: ${response.status} ${await response.text()}`
+      },
+    },
+  }
   return {
     event: async ({ event }) => {
       if (event.type === "session.deleted") {
@@ -144,6 +176,7 @@ export const KitsunePlugin: Plugin = async ({ client }) => {
     },
 
     tool: {
+      ...taskTools,
       kitsune_transition: {
         description: "Transition to the next phase in the Kitsune workflow. Call this when you want to advance: READY (plan→implement), DONE (implement→test), PASS (test→done), or FAIL (test→implement or implement→plan).",
         args: {
